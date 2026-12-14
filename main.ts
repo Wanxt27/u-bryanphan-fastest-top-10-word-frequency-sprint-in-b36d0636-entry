@@ -26,19 +26,19 @@ let k1s = new Int32Array(cap);
 let k2s = new Int32Array(cap);
 let counts = new Int32Array(cap);
 let starts = new Int32Array(cap);
-let lens = new Int32Array(cap);
 let hashes = new Int32Array(cap);
 let slots = new Int32Array(cap);
 
-// Long-word table (> 12 letters, hash + exact compare).
+// Long-word table (> 12 letters, hash + exact compare), allocated lazily
+// on the first long word so short-word tests never pay for it.
 let lcap = 4096;
 let lmask = lcap - 1;
 let lused = 0;
-let lstarts = new Int32Array(lcap).fill(-1);
-let llens = new Int32Array(lcap);
-let lcounts = new Int32Array(lcap);
-let lhashes = new Int32Array(lcap);
-let lslots = new Int32Array(lcap);
+let lstarts = null;
+let llens = null;
+let lcounts = null;
+let lhashes = null;
+let lslots = null;
 
 let i = 0;
 while (i < n) {
@@ -60,14 +60,13 @@ while (i < n) {
   }
   if (len <= 12) {
     if (used * 10 > cap * 7) {
-      const o1 = k1s, o2 = k2s, oc = counts, os = starts, ol = lens, oh = hashes;
+      const o1 = k1s, o2 = k2s, oc = counts, os = starts, oh = hashes;
       cap *= 2;
       mask = cap - 1;
       k1s = new Int32Array(cap);
       k2s = new Int32Array(cap);
       counts = new Int32Array(cap);
       starts = new Int32Array(cap);
-      lens = new Int32Array(cap);
       hashes = new Int32Array(cap);
       slots = new Int32Array(cap);
       let u = 0;
@@ -79,7 +78,6 @@ while (i < n) {
         k2s[p] = o2[k];
         counts[p] = oc[k];
         starts[p] = os[k];
-        lens[p] = ol[k];
         hashes[p] = oh[k];
         slots[u++] = p;
       }
@@ -91,7 +89,6 @@ while (i < n) {
         k2s[p] = k2;
         counts[p] = 1;
         starts[p] = st;
-        lens[p] = len;
         hashes[p] = h;
         slots[used++] = p;
         break;
@@ -100,6 +97,13 @@ while (i < n) {
       p = (p + 1) & mask;
     }
   } else {
+    if (lstarts === null) {
+      lstarts = new Int32Array(lcap).fill(-1);
+      llens = new Int32Array(lcap);
+      lcounts = new Int32Array(lcap);
+      lhashes = new Int32Array(lcap);
+      lslots = new Int32Array(lcap);
+    }
     if (lused * 10 > lcap * 7) {
       const os = lstarts, ol = llens, oc = lcounts, oh = lhashes;
       lcap *= 2;
@@ -153,21 +157,39 @@ function cmpWord(s1, l1, s2, l2) {
 }
 
 // Threshold count: the 10th highest count (0 when fewer than 10 distinct).
+// Only entries at or above it can reach the answer, so the lexicographic
+// work below runs on that small candidate set, not on every distinct word.
 const topC = [];
-function pushC(c) {
+for (let u = 0; u < used; u++) {
+  const c = counts[slots[u]];
+  if (topC.length === 10 && c <= topC[9]) continue;
   let j = topC.length < 10 ? topC.length : 9;
-  if (j === 9 && topC.length === 10 && c <= topC[9]) return;
   while (j > 0 && topC[j - 1] < c) { topC[j] = topC[j - 1]; j--; }
   topC[j] = c;
 }
-for (let u = 0; u < used; u++) pushC(counts[slots[u]]);
-for (let u = 0; u < lused; u++) pushC(lcounts[lslots[u]]);
+for (let u = 0; u < lused; u++) {
+  const c = lcounts[lslots[u]];
+  if (topC.length === 10 && c <= topC[9]) continue;
+  let j = topC.length < 10 ? topC.length : 9;
+  while (j > 0 && topC[j - 1] < c) { topC[j] = topC[j - 1]; j--; }
+  topC[j] = c;
+}
 const threshold = used + lused <= 10 ? 0 : topC[9];
+
+// Length of a packed short word, from the magnitude of its base-32 halves
+// (digits are 1..26, so the leading digit is never zero).
+function packedLen(k1, k2) {
+  if (k2) {
+    return 6 + (k2 < 32 ? 1 : k2 < 1024 ? 2 : k2 < 32768 ? 3 :
+      k2 < 1048576 ? 4 : k2 < 33554432 ? 5 : 6);
+  }
+  return k1 < 32 ? 1 : k1 < 1024 ? 2 : k1 < 32768 ? 3 :
+    k1 < 1048576 ? 4 : k1 < 33554432 ? 5 : 6;
+}
 
 // Bounded top 10: count descending, then word ascending in byte order.
 const top = [];
 function consider(s, l, c) {
-  if (c < threshold) return;
   if (top.length === 10) {
     const last = top[9];
     if (c < last[2]) return;
@@ -185,11 +207,13 @@ function consider(s, l, c) {
 }
 for (let u = 0; u < used; u++) {
   const p = slots[u];
-  consider(starts[p], lens[p], counts[p]);
+  const c = counts[p];
+  if (c >= threshold) consider(starts[p], packedLen(k1s[p], k2s[p]), c);
 }
 for (let u = 0; u < lused; u++) {
   const p = lslots[u];
-  consider(lstarts[p], llens[p], lcounts[p]);
+  const c = lcounts[p];
+  if (c >= threshold) consider(lstarts[p], llens[p], c);
 }
 
 let out = '';
